@@ -1,14 +1,8 @@
 name: Deploy
 
 on:
+  # imani-deploy#831: no channel input. A manual run must select a tag and always goes to releases.
   workflow_dispatch:
-    inputs:
-      channel:
-        description: 'Target repository'
-        required: true
-        default: 'releases'
-        type: choice
-        options: ['releases', 'snapshots']
   push:
     tags:
       - 'v*'
@@ -19,6 +13,7 @@ env:
 
 jobs:
   deploy:
+    if: github.ref_type == 'tag'  # imani-deploy#831: publish only from a tag, never a branch
     runs-on: ubuntu-latest
     # The environment is derived from the same rule the `Determine channel` step applies: a tag
     # push deploys to releases, a manual run deploys to whatever the operator chose.
@@ -28,7 +23,7 @@ jobs:
     # do. The previous `${{ steps.chan.outputs.channel }}` made the whole file invalid, which is
     # why this workflow had never run: 17 runs, 0 jobs, 0 successes, and GitHub listing it by path
     # instead of by name because it could not parse it far enough to read `name:`.
-    environment: ${{ github.event_name == 'push' && 'releases' || inputs.channel }}
+    environment: releases
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -40,14 +35,9 @@ jobs:
         id: chan
         shell: bash
         run: |
-          if [[ "${{ github.event_name }}" == "push" ]]; then
-            echo "channel=releases" >> $GITHUB_OUTPUT
-          else
-            echo "channel=${{ inputs.channel }}" >> $GITHUB_OUTPUT
-          fi
+          echo "channel=releases" >> $GITHUB_OUTPUT
 
       - name: Validate tag format (push events)
-        if: ${{ github.event_name == 'push' }}
         shell: bash
         run: |
           REF="${GITHUB_REF#refs/tags/}"
@@ -78,7 +68,7 @@ jobs:
           # evaluated when the step starts, and SERVER_ID is written to $GITHUB_ENV by an earlier
           # step, so it does resolve -- but repeating the rule from a context that is always
           # available removes the ordering dependency, which is what made this fragile.
-          server-id: ${{ github.event_name == 'push' && 'reposilite-releases' || (inputs.channel == 'releases' && 'reposilite-releases' || 'reposilite-snapshots') }}
+          server-id: reposilite-releases
           server-username: ${{ secrets.REPO_USER }}
           server-password: ${{ secrets.REPO_TOKEN }}
           gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
@@ -86,6 +76,13 @@ jobs:
 
       - name: Install BOM locally
         run: mvn -B -f pom.xml clean install
+
+      - name: Refuse if this version is already on the registry (imani-deploy#831)
+        # Anonymous HEAD on every deployable module's pom. Anything but 404 refuses (fails closed).
+        # Checks both the BOM reactor and the aggregate reactor that is deployed below.
+        run: |
+          python3 .github/scripts/check-not-published.py
+          (cd aggregate && python3 ../.github/scripts/check-not-published.py)
 
       - name: Deploy aggregated modules
         run: mvn -B -f aggregate/pom.xml -T 1C -DskipTests -DaltDeploymentRepository="${SERVER_ID}::default::${REPO_URL}" deploy
